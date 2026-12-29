@@ -17,10 +17,12 @@ export async function buildApp(options = {}) {
     origin: config.FRONTEND_ORIGIN,
   });
 
-  app.get('/healthz', async () => ({
+  const healthHandler = async () => ({
     status: 'ok',
     timestamp: new Date().toISOString(),
-  }));
+  });
+  app.get('/health', healthHandler);
+  app.get('/healthz', healthHandler);
 
   app.get('/readyz', async (request, reply) => {
     if (!database) {
