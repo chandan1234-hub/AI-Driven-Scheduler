@@ -39,3 +39,4 @@ lerna-debug.log*
 # Documentation and specifications
 /design/
 /spec/
+PRODUCT.md

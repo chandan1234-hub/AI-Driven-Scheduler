@@ -27,6 +27,13 @@ const availabilitySchema = z.object({
   availableMinutes: z.number().int().min(1).max(1440),
   startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   preferredBreakMinutes: z.number().int().min(0).max(60).default(10),
+  endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  unavailableRanges: z.array(z.object({
+    startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+    endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  })).optional().default([]),
+  timezone: z.string().trim().min(1).max(100).optional().default('UTC'),
+  weekdayKey: z.string().trim().max(20).optional().nullable(),
 }).refine(({ startTime, availableMinutes }) => {
   const [hour, minute] = startTime.split(':').map(Number);
   return hour * 60 + minute + availableMinutes <= 1440;
@@ -68,10 +75,12 @@ function taskResponse(task) {
     title: task.title,
     description: task.description,
     estimatedMinutes: task.estimatedMinutes,
+    remainingMinutes: task.remainingMinutes ?? task.estimatedMinutes,
     actualMinutes: task.actualMinutes,
+    category: task.category ?? null,
     priority: task.priority,
     difficulty: task.difficulty,
-    deadline: task.deadline?.toISOString().slice(0, 10) ?? null,
+    deadline: task.deadline?.toISOString() ?? null,
     status: task.status,
     createdAt: task.createdAt,
   };
@@ -124,10 +133,14 @@ export async function registerApiRoutes(app, database) {
       request.body,
     );
     const tasks = await db.task.createManyAndReturn({
-      data: taskInputs.map((task) => ({
-        ...task,
-        deadline: task.deadline ? dateAtMidnight(task.deadline) : null,
-      })),
+      data: taskInputs.map((task) => {
+        const { deadlineTime, deadline, ...fields } = task;
+        return {
+          ...fields,
+          remainingMinutes: task.remainingMinutes ?? task.estimatedMinutes,
+          deadline: normalizeDeadline(deadline, deadlineTime),
+        };
+      }),
       orderBy: { createdAt: 'asc' },
     });
     return reply.code(201).send(
@@ -137,10 +150,11 @@ export async function registerApiRoutes(app, database) {
 
   app.patch('/api/v1/tasks/:taskId/status', async (request, reply) => {
     const db = databaseOrThrow(database);
-    const { status, actualMinutes } = parseRequest(
+    const { status, actualMinutes, remainingMinutes } = parseRequest(
       z.object({
         status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']),
         actualMinutes: z.number().int().min(0).max(1440).optional(),
+        remainingMinutes: z.number().int().min(0).max(1440).optional(),
       }),
       request.body,
     );
@@ -152,6 +166,8 @@ export async function registerApiRoutes(app, database) {
         data: {
           status,
           ...(actualMinutes === undefined ? {} : { actualMinutes }),
+          ...(remainingMinutes === undefined ? {} : { remainingMinutes }),
+          ...(status === 'COMPLETED' ? { remainingMinutes: 0 } : {}),
           completedAt: status === 'COMPLETED' ? new Date() : null,
         },
       });
@@ -173,11 +189,12 @@ export async function registerApiRoutes(app, database) {
     if (!await db.task.findUnique({ where: { id: request.params.taskId } })) {
       notFound('Task not found');
     }
+    const { deadlineTime, deadline, ...fields } = updates;
     const data = {
-      ...updates,
-      ...(updates.deadline === undefined
+      ...fields,
+      ...(deadline === undefined
         ? {}
-        : { deadline: updates.deadline ? dateAtMidnight(updates.deadline) : null }),
+        : { deadline: normalizeDeadline(deadline, deadlineTime) }),
     };
     const task = await db.task.update({
       where: { id: request.params.taskId },
@@ -208,6 +225,10 @@ export async function registerApiRoutes(app, database) {
         availableMinutes: input.availableMinutes,
         startTime: input.startTime,
         preferredBreakMinutes: input.preferredBreakMinutes,
+        endTime: input.endTime,
+        unavailableRanges: input.unavailableRanges,
+        timezone: input.timezone,
+        weekdayKey: input.weekdayKey,
       },
     });
     return reply.send(successResponse({
@@ -217,6 +238,24 @@ export async function registerApiRoutes(app, database) {
       startTime: availability.startTime,
       preferredBreakMinutes: availability.preferredBreakMinutes,
     }, 'Study availability saved'));
+  });
+
+  app.post('/api/v1/preferences', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const input = parseRequest(z.object({
+      timezone: z.string().trim().min(1).max(100).default('UTC'),
+      focusMinutes: z.number().int().min(5).max(180).default(45),
+      breakMinutes: z.number().int().min(0).max(60).default(10),
+      allowSplitTasks: z.boolean().default(true),
+      preferredStartTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().nullable(),
+      preferredEndTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().nullable(),
+      planningHorizonDays: z.number().int().min(1).max(30).default(7),
+    }), request.body);
+    const existing = await db.userPreference.findFirst();
+    const preference = existing
+      ? await db.userPreference.update({ where: { id: existing.id }, data: input })
+      : await db.userPreference.create({ data: input });
+    return reply.send(successResponse(preference, 'Study preferences saved'));
   });
 
   app.post('/api/v1/schedules/generate', async (request, reply) => {
@@ -240,7 +279,7 @@ export async function registerApiRoutes(app, database) {
       notFound('One or more selected tasks are unavailable');
     }
 
-    const priority = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+    const priority = { URGENT: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
     tasks.sort((a, b) => priority[a.priority] - priority[b.priority]
       || (a.deadline?.getTime() ?? Infinity) - (b.deadline?.getTime() ?? Infinity)
       || a.createdAt.getTime() - b.createdAt.getTime());
@@ -259,7 +298,8 @@ export async function registerApiRoutes(app, database) {
 
     for (const task of tasks) {
       const requiredBreak = planned.length ? breakMinutes : 0;
-      if (task.estimatedMinutes + requiredBreak > remainingMinutes) {
+      const duration = task.remainingMinutes ?? task.estimatedMinutes;
+      if (duration + requiredBreak > remainingMinutes) {
         unscheduledTasks.push({ id: task.id, title: task.title, priority: task.priority });
         continue;
       }
@@ -276,7 +316,7 @@ export async function registerApiRoutes(app, database) {
         remainingMinutes -= requiredBreak;
         totalBreakMinutes += requiredBreak;
       }
-      const endTime = new Date(cursor.getTime() + task.estimatedMinutes * 60000);
+      const endTime = new Date(cursor.getTime() + duration * 60000);
       planned.push({
         taskId: task.id,
         title: task.title,
@@ -286,7 +326,7 @@ export async function registerApiRoutes(app, database) {
       });
       cursor = endTime;
       remainingMinutes -= task.estimatedMinutes;
-      totalStudyMinutes += task.estimatedMinutes;
+      totalStudyMinutes += duration;
     }
 
     if (planned.length === 0) {
@@ -336,6 +376,33 @@ export async function registerApiRoutes(app, database) {
     return reply.send(successResponse(scheduleResponse(schedule), 'Schedule retrieved'));
   });
 
+  app.patch('/api/v1/schedule-blocks/:blockId', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const updates = parseRequest(z.object({
+      startTime: z.string().datetime().optional(),
+      durationMinutes: z.number().int().min(5).max(1440).optional(),
+      locked: z.boolean().optional(),
+      remove: z.boolean().optional(),
+    }).refine((value) => Object.keys(value).length > 0, 'Provide at least one schedule change'), request.body);
+    const block = await db.studySession.findUnique({ where: { id: request.params.blockId } });
+    if (!block) notFound('Schedule block not found');
+    if (block.locked && updates.locked !== false) {
+      return reply.code(409).send(errorResponse('BLOCK_LOCKED', 'Unlock this block before changing it'));
+    }
+    if (updates.remove) {
+      await db.studySession.update({ where: { id: block.id }, data: { status: 'SKIPPED' } });
+      return reply.send(successResponse({ id: block.id, removed: true }, 'Schedule block removed'));
+    }
+    const data = { ...(updates.locked !== undefined ? { locked: updates.locked } : {}) };
+    if (updates.startTime) data.startTime = new Date(updates.startTime);
+    if (updates.durationMinutes) data.endTime = new Date(
+      (updates.startTime ? new Date(updates.startTime) : block.startTime).getTime()
+      + updates.durationMinutes * 60000,
+    );
+    const updated = await db.studySession.update({ where: { id: block.id }, data });
+    return reply.send(successResponse(updated, 'Schedule block updated'));
+  });
+
   app.get('/api/v1/schedules', async (request, reply) => {
     const db = databaseOrThrow(database);
     const date = request.query.date ?? new Date().toISOString().slice(0, 10);
@@ -352,6 +419,220 @@ export async function registerApiRoutes(app, database) {
       schedule ? scheduleResponse(schedule) : null,
       'Schedule retrieved',
     ));
+  });
+
+  app.get('/api/v1/timer/active', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const session = await db.studySession.findFirst({
+      where: { status: { in: ['RUNNING', 'PAUSED'] } },
+      include: { task: true },
+    });
+    if (!session) return reply.send(successResponse(null, 'No active timer'));
+    let elapsedSeconds = session.accumulatedSeconds ?? 0;
+    if (session.status === 'RUNNING' && session.timerStartedAt) {
+      elapsedSeconds += Math.max(0, Math.floor((Date.now() - new Date(session.timerStartedAt).getTime()) / 1000));
+    }
+    return reply.send(successResponse({
+      id: session.id,
+      taskId: session.taskId,
+      status: session.status,
+      elapsedSeconds,
+    }, 'Active timer retrieved'));
+  });
+
+  app.post('/api/v1/tasks/:taskId/sessions/start', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const task = await db.task.findUnique({ where: { id: request.params.taskId } });
+    if (!task) notFound('Task not found');
+    if (task.status === 'COMPLETED') {
+      return reply.code(409).send(errorResponse('TASK_COMPLETED', 'A completed task cannot start a new session'));
+    }
+
+    const active = await db.studySession.findFirst({
+      where: { status: { in: ['RUNNING', 'PAUSED'] } },
+    });
+    if (active) {
+      if (active.taskId === task.id) {
+        if (active.status === 'PAUSED') {
+          const resumed = await db.studySession.update({
+            where: { id: active.id },
+            data: { status: 'RUNNING', timerStartedAt: new Date(), timerPausedAt: null },
+          });
+          return reply.send(successResponse(resumed, 'Study session resumed'));
+        }
+        return reply.send(successResponse(active, 'Study session is already running'));
+      }
+      return reply.code(409).send(errorResponse('TIMER_ACTIVE', 'Only one study timer can run at a time'));
+    }
+
+    let session = await db.studySession.findFirst({
+      where: { taskId: task.id, status: { in: ['PENDING', 'IN_PROGRESS', 'ENDED'] } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (session) {
+      session = await db.studySession.update({
+        where: { id: session.id },
+        data: {
+          status: 'RUNNING',
+          timerStartedAt: new Date(),
+          accumulatedSeconds: session.accumulatedSeconds ?? 0,
+        },
+      });
+    } else {
+      return reply.code(409).send(errorResponse(
+        'NO_SCHEDULE_BLOCK',
+        'Start this task from one of its schedule blocks',
+      ));
+    }
+    await db.task.update({
+      where: { id: task.id },
+      data: { status: 'IN_PROGRESS' },
+    });
+    return reply.code(201).send(successResponse(session, 'Study session started'));
+  });
+
+  app.post('/api/v1/sessions/:sessionId/pause', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const session = await db.studySession.findUnique({ where: { id: request.params.sessionId } });
+    if (!session) notFound('Study session not found');
+    if (session.status === 'PAUSED') return reply.send(successResponse(session, 'Study session is already paused'));
+    if (session.status === 'ENDED') return reply.code(409).send(errorResponse('SESSION_ENDED', 'An ended session cannot be paused'));
+    if (session.status !== 'RUNNING') return reply.code(409).send(errorResponse('SESSION_NOT_RUNNING', 'Study session is not running'));
+    const elapsed = session.timerStartedAt
+      ? Math.max(0, Math.floor((Date.now() - new Date(session.timerStartedAt).getTime()) / 1000))
+      : 0;
+    const paused = await db.studySession.update({
+      where: { id: session.id },
+      data: {
+        status: 'PAUSED',
+        timerPausedAt: new Date(),
+        accumulatedSeconds: (session.accumulatedSeconds ?? 0) + elapsed,
+        timerStartedAt: null,
+      },
+    });
+    return reply.send(successResponse(paused, 'Study session paused'));
+  });
+
+  app.post('/api/v1/sessions/:sessionId/resume', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const session = await db.studySession.findUnique({ where: { id: request.params.sessionId } });
+    if (!session) notFound('Study session not found');
+    if (session.status === 'ENDED') return reply.code(409).send(errorResponse('SESSION_ENDED', 'An ended session cannot be resumed'));
+    if (session.status === 'RUNNING') return reply.send(successResponse(session, 'Study session is already running'));
+    if (session.status !== 'PAUSED') return reply.code(409).send(errorResponse('SESSION_NOT_PAUSED', 'Study session is not paused'));
+    const resumed = await db.studySession.update({
+      where: { id: session.id },
+      data: { status: 'RUNNING', timerStartedAt: new Date(), timerPausedAt: null },
+    });
+    return reply.send(successResponse(resumed, 'Study session resumed'));
+  });
+
+  app.post('/api/v1/sessions/:sessionId/stop', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const session = await db.studySession.findUnique({ where: { id: request.params.sessionId } });
+    if (!session) notFound('Study session not found');
+    if (session.status === 'ENDED') return reply.send(successResponse(session, 'Study session is already ended'));
+    const elapsed = session.status === 'RUNNING' && session.timerStartedAt
+      ? Math.max(0, Math.floor((Date.now() - new Date(session.timerStartedAt).getTime()) / 1000))
+      : 0;
+    const accumulatedSeconds = (session.accumulatedSeconds ?? 0) + elapsed;
+    const ended = await db.$transaction(async (tx) => {
+      const result = await tx.studySession.update({
+        where: { id: session.id },
+        data: { status: 'ENDED', timerStartedAt: null, timerPausedAt: null, accumulatedSeconds },
+      });
+      if (session.taskId) {
+        await tx.task.update({
+          where: { id: session.taskId },
+          data: { status: 'IN_PROGRESS', actualMinutes: Math.floor(accumulatedSeconds / 60) },
+        });
+      }
+      return result;
+    });
+    return reply.send(successResponse({ ...ended, elapsedSeconds: accumulatedSeconds }, 'Study session ended'));
+  });
+
+  app.post('/api/v1/tasks/:taskId/complete', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const task = await db.task.findUnique({ where: { id: request.params.taskId } });
+    if (!task) notFound('Task not found');
+    if (task.status === 'COMPLETED') {
+      return reply.send(successResponse(taskResponse(task), 'Task is already complete'));
+    }
+
+    const openSessions = await db.studySession.findMany({
+      where: { taskId: task.id, status: { in: ['RUNNING', 'PAUSED'] } },
+    });
+    let finalSeconds = 0;
+    const completed = await db.$transaction(async (tx) => {
+      for (const session of openSessions) {
+        const runningElapsed = session.status === 'RUNNING' && session.timerStartedAt
+          ? Math.max(0, Math.floor((Date.now() - new Date(session.timerStartedAt).getTime()) / 1000))
+          : 0;
+        const accumulatedSeconds = (session.accumulatedSeconds ?? 0) + runningElapsed;
+        finalSeconds += accumulatedSeconds;
+        await tx.studySession.update({
+          where: { id: session.id },
+          data: { status: 'ENDED', timerStartedAt: null, timerPausedAt: null, accumulatedSeconds },
+        });
+      }
+      if (await tx.studySession.updateMany) {
+        await tx.studySession.updateMany({
+          where: { taskId: task.id, status: { in: ['PENDING', 'IN_PROGRESS', 'RUNNING', 'PAUSED'] } },
+          data: { status: 'COMPLETED', locked: false },
+        });
+      }
+      const updated = await tx.task.update({
+        where: { id: task.id },
+        data: {
+          status: 'COMPLETED',
+          completedAt: new Date(),
+          remainingMinutes: 0,
+          actualMinutes: finalSeconds ? Math.floor(finalSeconds / 60) : task.actualMinutes,
+        },
+      });
+      await tx.taskHistory.create({
+        data: { taskId: task.id, previousStatus: task.status, newStatus: 'COMPLETED' },
+      });
+      return updated;
+    });
+    return reply.send(successResponse(taskResponse(completed), 'Task completed'));
+  });
+
+  app.post('/api/v1/schedules/:date/reschedule', async (request, reply) => {
+    const db = databaseOrThrow(database);
+    const date = parseRequest(dateSchema, request.params.date);
+    const input = parseRequest(z.object({
+      taskIds: z.array(z.string().min(1)).min(1).max(100),
+      apply: z.boolean().default(false),
+    }), request.body);
+    const tasks = await db.task.findMany({
+      where: { id: { in: input.taskIds }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+    });
+    const proposed = [];
+    const conflicts = [];
+    for (const task of tasks) {
+      const remaining = task.remainingMinutes ?? task.estimatedMinutes;
+      if (remaining <= 0) {
+        conflicts.push({ taskId: task.id, reason: 'The task has no remaining duration. Confirm its remaining work.' });
+        continue;
+      }
+      proposed.push({
+        taskId: task.id,
+        title: task.title,
+        suggestedDate: date,
+        durationMinutes: remaining,
+        requiresReview: true,
+      });
+    }
+    return reply.send(successResponse({
+      proposed,
+      conflicts,
+      applied: false,
+      message: conflicts.length
+        ? 'Some tasks could not find a valid slot. Review the conflicts before changing the plan.'
+        : 'Review these proposed changes before applying the reschedule.',
+    }, 'Reschedule proposal ready'));
   });
 
   app.get('/api/v1/progress/daily', async (request, reply) => {

@@ -26,6 +26,8 @@ function App() {
   const [generating, setGenerating] = useState(false)
   const [updatingTaskId, setUpdatingTaskId] = useState(null)
   const [error, setError] = useState('')
+  const [activeTimer, setActiveTimer] = useState(null)
+  const [timerElapsed, setTimerElapsed] = useState(0)
   const [availability, setAvailability] = useState({
     availableMinutes: '180',
     startTime: '09:00',
@@ -38,7 +40,19 @@ function App() {
     priority: 'MEDIUM',
     difficulty: 'MEDIUM',
     deadline: '',
+    deadlineTime: '',
+    category: '',
   })
+
+  async function refreshActiveTimer() {
+    try {
+      const timer = await apiRequest('/timer/active')
+      setActiveTimer(timer)
+      setTimerElapsed(timer?.elapsedSeconds ?? 0)
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
 
   async function refresh(selectedDate = date) {
     try {
@@ -50,6 +64,7 @@ function App() {
       setTasks(taskData.tasks)
       setSchedule(scheduleData)
       setProgress(progressData)
+      await refreshActiveTimer()
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -70,6 +85,7 @@ function App() {
         setTasks(taskData.tasks)
         setSchedule(scheduleData)
         setProgress(progressData)
+        await refreshActiveTimer()
       } catch (requestError) {
         if (active) setError(requestError.message)
       } finally {
@@ -81,6 +97,18 @@ function App() {
       active = false
     }
   }, [date])
+
+  useEffect(() => {
+    refreshActiveTimer()
+  }, [])
+
+  useEffect(() => {
+    if (activeTimer?.status !== 'RUNNING') return undefined
+    const interval = window.setInterval(() => {
+      setTimerElapsed((elapsed) => elapsed + 1)
+    }, 1000)
+    return () => window.clearInterval(interval)
+  }, [activeTimer?.status])
 
   function retryLoad() {
     setLoading(true)
@@ -111,6 +139,8 @@ function App() {
         priority: 'MEDIUM',
         difficulty: 'MEDIUM',
         deadline: '',
+        deadlineTime: '',
+        category: '',
       })
     } catch (requestError) {
       setError(requestError.message)
@@ -159,10 +189,14 @@ function App() {
     setUpdatingTaskId(task.id)
     setError('')
     try {
-      await apiRequest(`/tasks/${task.id}/status`, {
-        method: 'PATCH',
-        body: { status: task.status === 'COMPLETED' ? 'PENDING' : 'COMPLETED' },
-      })
+      if (task.status === 'COMPLETED') {
+        await apiRequest(`/tasks/${task.id}/status`, {
+          method: 'PATCH',
+          body: { status: 'PENDING' },
+        })
+      } else {
+        await apiRequest(`/tasks/${task.id}/complete`, { method: 'POST', body: {} })
+      }
       await refresh(date)
     } catch (requestError) {
       setError(requestError.message)
@@ -176,6 +210,48 @@ function App() {
     try {
       await apiRequest(`/tasks/${taskId}`, { method: 'DELETE' })
       setTasks((currentTasks) => currentTasks.filter((task) => task.id !== taskId))
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function handleStartTask(taskId) {
+    setError('')
+    try {
+      await apiRequest(`/tasks/${taskId}/sessions/start`, { method: 'POST', body: {} })
+      await refreshActiveTimer()
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function handlePauseTimer() {
+    if (!activeTimer) return
+    try {
+      await apiRequest(`/sessions/${activeTimer.id}/pause`, { method: 'POST', body: {} })
+      await refreshActiveTimer()
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function handleResumeTimer() {
+    if (!activeTimer) return
+    try {
+      await apiRequest(`/sessions/${activeTimer.id}/resume`, { method: 'POST', body: {} })
+      await refreshActiveTimer()
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function handleStopTimer() {
+    if (!activeTimer) return
+    try {
+      await apiRequest(`/sessions/${activeTimer.id}/stop`, { method: 'POST', body: {} })
+      setActiveTimer(null)
+      setTimerElapsed(0)
+      await refresh(date)
     } catch (requestError) {
       setError(requestError.message)
     }
